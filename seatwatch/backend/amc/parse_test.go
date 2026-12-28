@@ -79,3 +79,43 @@ func TestParseSeatingLayout(t *testing.T) {
 		t.Errorf("F10 = %+v", f10)
 	}
 }
+
+func TestParseShowtimesWithPropsAfterShowtimeObject(t *testing.T) {
+	html, err := os.ReadFile("testdata/showtimes_2026_12.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	showtimes, err := ParseShowtimes(string(html))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(showtimes) != 74 {
+		t.Fatalf("expected 74 showtimes, got %d", len(showtimes))
+	}
+	var doomsday *Showtime
+	for i := range showtimes {
+		if showtimes[i].ID == 145349324 {
+			doomsday = &showtimes[i]
+		}
+	}
+	if doomsday == nil {
+		t.Fatal("showtime 145349324 not found")
+	}
+	if doomsday.MovieTitle != "Avengers: Doomsday" {
+		t.Errorf("title = %q", doomsday.MovieTitle)
+	}
+	if doomsday.Format != "Dolby Cinema at AMC" {
+		t.Errorf("format = %q", doomsday.Format)
+	}
+	if doomsday.Status != "AlmostFull" {
+		t.Errorf("status = %q", doomsday.Status)
+	}
+	if got := doomsday.ShowAt.UTC().Format("2006-01-02T15:04"); got != "2026-12-18T12:20" {
+		t.Errorf("showAt = %s", got)
+	}
+	for _, st := range showtimes {
+		if st.MovieTitle == "" || st.Format == "" {
+			t.Errorf("showtime %d is missing its title or format (slug %s)", st.ID, st.MovieSlug)
+		}
+	}
+}

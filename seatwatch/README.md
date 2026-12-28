@@ -62,7 +62,9 @@ stdout instead of sent (useful for testing).
 Other knobs: `PORT`, `DB_URL`, `REFRESH_INTERVAL` (pause between sweeps,
 e.g. `2m`), `MAX_LOOKAHEAD_DAYS`, `AMC_REQUEST_INTERVAL` (rate-limit spacing),
 `THEATRE_PATH` (any AMC theatre's site path), `STATIC_DIR` (serve the built
-frontend from the backend).
+frontend from the backend), `AMC_EGRESS_INTERFACE` (macOS only: send AMC
+requests out through one network interface, e.g. `en0`, when a VPN owns the
+default route; AMC challenges requests from datacenter addresses).
 
 ### Testing the alert email end-to-end
 

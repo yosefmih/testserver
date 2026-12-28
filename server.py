@@ -2,6 +2,8 @@ from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 import json
 import time
 import threading
+import queue
+import hashlib
 import signal
 import logging
 from collections import defaultdict
@@ -19,6 +21,7 @@ import decimal
 import math
 import redis
 import base64
+from dataclasses import dataclass, field
 from datetime import datetime
 from dotenv import load_dotenv
 from pydub import AudioSegment
@@ -289,6 +292,185 @@ class LogSpamController:
         }
 
 log_spam = LogSpamController()
+
+# The settlement engine behind /deadlock deadlocks on purpose: it is a target for
+# profilers and stack dumpers. Do not fix its locking.
+SETTLEMENT_ACCOUNT_COUNT = 12
+SETTLEMENT_WORKER_COUNT = 4
+SETTLEMENT_TRANSFER_COUNT = 200_000
+SETTLEMENT_JOURNAL_CAPACITY = 8
+SETTLEMENT_CHECKPOINT_INTERVAL = 32
+SETTLEMENT_VAR_SCENARIOS = 400
+SETTLEMENT_FEE_BASIS_POINTS = 5
+
+@dataclass
+class SettlementAccount:
+    account_id: int
+    currency: str
+    balance_cents: int
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+@dataclass(frozen=True)
+class Transfer:
+    transfer_id: int
+    source_id: int
+    destination_id: int
+    amount_cents: int
+
+@dataclass(frozen=True)
+class JournalEntry:
+    transfer: Transfer
+    debited_cents: int
+    credited_cents: int
+
+class FxRates:
+    def __init__(self):
+        self._usd_per_unit = {'USD': 1.0, 'EUR': 1.08, 'GBP': 1.27, 'JPY': 0.0067}
+        self._lock = threading.Lock()
+
+    def usd_rate(self, currency):
+        with self._lock:
+            return self._usd_per_unit[currency]
+
+    def convert(self, amount_cents, source_currency, destination_currency):
+        with self._lock:
+            rate = self._usd_per_unit[source_currency] / self._usd_per_unit[destination_currency]
+        return int(amount_cents * rate)
+
+    def drift_until(self, stopped):
+        while not stopped.wait(0.1):
+            with self._lock:
+                for currency in ('EUR', 'GBP', 'JPY'):
+                    self._usd_per_unit[currency] *= 1 + random.gauss(0, 0.0005)
+
+class RiskEngine:
+    def __init__(self, accounts, rates):
+        self._accounts = accounts
+        self._rates = rates
+        self._lock = threading.Lock()
+        self._value_at_risk_by_currency = {}
+
+    def revalue_until(self, stopped):
+        while not stopped.wait(0.001):
+            self._revalue_portfolio()
+
+    def value_at_risk(self):
+        with self._lock:
+            return dict(self._value_at_risk_by_currency)
+
+    def _revalue_portfolio(self):
+        with self._lock:
+            totals = defaultdict(float)
+            for account in self._accounts:
+                exposure_usd = self._read_exposure_usd(account)
+                totals[account.currency] += self._simulate_value_at_risk(exposure_usd)
+            self._value_at_risk_by_currency = dict(totals)
+
+    def _read_exposure_usd(self, account):
+        with account.lock:
+            balance_cents = account.balance_cents
+        return balance_cents / 100 * self._rates.usd_rate(account.currency)
+
+    @staticmethod
+    def _simulate_value_at_risk(exposure_usd):
+        losses = sorted(exposure_usd * random.gauss(0, 0.02) for _ in range(SETTLEMENT_VAR_SCENARIOS))
+        return losses[int(SETTLEMENT_VAR_SCENARIOS * 0.99)]
+
+class SettlementJournal:
+    def __init__(self, risk):
+        self._risk = risk
+        self._pending = queue.Queue(maxsize=SETTLEMENT_JOURNAL_CAPACITY)
+        self._chain_hash = hashlib.sha256()
+        self.written = 0
+        self.checkpoints = 0
+
+    def append(self, entry):
+        self._pending.put(entry)
+
+    def close(self):
+        self._pending.put(None)
+
+    def write_until_closed(self):
+        while (entry := self._pending.get()) is not None:
+            self._write(entry)
+            if self.written % SETTLEMENT_CHECKPOINT_INTERVAL == 0:
+                self._checkpoint()
+
+    def _write(self, entry):
+        self._chain_hash.update(repr(entry).encode())
+        self.written += 1
+
+    def _checkpoint(self):
+        value_at_risk = self._risk.value_at_risk()
+        self._chain_hash.update(json.dumps(value_at_risk, sort_keys=True).encode())
+        self.checkpoints += 1
+
+class SettlementEngine:
+    def __init__(self):
+        self.run_id = uuid.uuid4().hex[:8]
+        currencies = ('USD', 'EUR', 'GBP', 'JPY')
+        self._accounts = [
+            SettlementAccount(account_id, currencies[account_id % len(currencies)], 100_000_000)
+            for account_id in range(SETTLEMENT_ACCOUNT_COUNT)
+        ]
+        self._rates = FxRates()
+        self._risk = RiskEngine(self._accounts, self._rates)
+        self._journal = SettlementJournal(self._risk)
+        self._stopped = threading.Event()
+        self._rejected_by_worker = [0] * SETTLEMENT_WORKER_COUNT
+
+    def settle_all(self):
+        self._start_thread('fx-feed', self._rates.drift_until, self._stopped)
+        self._start_thread('risk-revaluer', self._risk.revalue_until, self._stopped)
+        journal_writer = self._start_thread('journal-writer', self._journal.write_until_closed)
+        workers = [
+            self._start_thread(f'settler-{index}', self._settle_partition, index)
+            for index in range(SETTLEMENT_WORKER_COUNT)
+        ]
+        for worker in workers:
+            worker.join()
+        self._journal.close()
+        journal_writer.join()
+        self._stopped.set()
+        return {
+            'run_id': self.run_id,
+            'settled': self._journal.written,
+            'rejected': sum(self._rejected_by_worker),
+            'checkpoints': self._journal.checkpoints
+        }
+
+    def _start_thread(self, role, target, *args):
+        thread = threading.Thread(target=target, args=args, name=f'{role}-{self.run_id}', daemon=True)
+        thread.start()
+        return thread
+
+    def _settle_partition(self, worker_index):
+        for transfer_id in range(worker_index, SETTLEMENT_TRANSFER_COUNT, SETTLEMENT_WORKER_COUNT):
+            if not self._settle(self._random_transfer(transfer_id)):
+                self._rejected_by_worker[worker_index] += 1
+
+    @staticmethod
+    def _random_transfer(transfer_id):
+        source_id, destination_id = random.sample(range(SETTLEMENT_ACCOUNT_COUNT), 2)
+        return Transfer(transfer_id, source_id, destination_id, random.randint(100, 500_000))
+
+    def _settle(self, transfer):
+        source = self._accounts[transfer.source_id]
+        destination = self._accounts[transfer.destination_id]
+        first, second = sorted((source, destination), key=lambda account: account.account_id)
+        with first.lock, second.lock:
+            return self._apply_transfer(transfer, source, destination)
+
+    def _apply_transfer(self, transfer, source, destination):
+        fee_cents = transfer.amount_cents * SETTLEMENT_FEE_BASIS_POINTS // 10_000
+        debited_cents = transfer.amount_cents + fee_cents
+        if source.balance_cents < debited_cents:
+            return False
+        credited_cents = self._rates.convert(transfer.amount_cents, source.currency, destination.currency)
+        source.balance_cents -= debited_cents
+        destination.balance_cents += credited_cents
+        self._journal.append(JournalEntry(transfer, debited_cents, credited_cents))
+        return True
 
 class MetricsCollector:
     def __init__(self):
@@ -1192,6 +1374,11 @@ class SimpleHandler(BaseHTTPRequestHandler):
             })
             self.log_request_info(status_code, time.time() - start_time)
             return
+
+        elif self.path == '/deadlock':
+            engine = SettlementEngine()
+            logger.info(f"Settlement run {engine.run_id} started in pid {os.getpid()}")
+            self.handle_request(lambda: self.send_json_response(200, engine.settle_all()))
 
         elif self.path == '/test_bg':
             self._log_detailed_request_info("test_bg")

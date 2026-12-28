@@ -30,7 +30,10 @@ func main() {
 		log.Fatalf("initializing schema: %v", err)
 	}
 
-	client := amc.NewClient(envOr("THEATRE_PATH", amc.DefaultTheatrePath), envDurationOr("AMC_REQUEST_INTERVAL", 400*time.Millisecond))
+	client, err := amc.NewClient(envOr("THEATRE_PATH", amc.DefaultTheatrePath), envDurationOr("AMC_REQUEST_INTERVAL", 400*time.Millisecond), os.Getenv("AMC_EGRESS_INTERFACE"))
+	if err != nil {
+		log.Fatalf("creating AMC client: %v", err)
+	}
 	mailer := NewMailerFromEnv()
 	theatreTZ, err := time.LoadLocation(envOr("THEATRE_TZ", "America/New_York"))
 	if err != nil {

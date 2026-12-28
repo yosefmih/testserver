@@ -59,7 +59,7 @@ func decodeFlightPayload(html string) (string, error) {
 var (
 	movieTitleRe = regexp.MustCompile(`\["\$","option","[^"]*",\{"value":"([a-z0-9-]+)","children":"([^"]+)"\}`)
 	formatRe     = regexp.MustCompile(`"id":"([a-z0-9-]+)-\d+","children":\["\$","div",null,\{"className":"[^"]*","children":\[\["\$","span",null,\{"children":"([^"]+)"`)
-	showtimeRe   = regexp.MustCompile(`"showtime":\{"showtimeId":(\d+),[^}]*"status":"([^"]+)","showDateTimeUtc":"([^"]+)"[^}]*\}[^}]*\},"aria-describedby":"([^"]+)"`)
+	showtimeRe   = regexp.MustCompile(`"showtime":\{"showtimeId":(\d+),[^}]*"status":"([^"]+)","showDateTimeUtc":"([^"]+)"[^}]*\}[^}]*\}[^{}]*?"aria-describedby":"([^"]+)"`)
 	groupNumRe   = regexp.MustCompile(`-\d+$`)
 )
 
